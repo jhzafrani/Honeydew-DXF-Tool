@@ -492,8 +492,8 @@
 "use strict";
 /* ---- build stamp: APP_BUILD must equal CACHE in both sw.js files — bump all three on every
         release (tools/tests/buildstamp.js checks they agree) ---- */
-const APP_BUILD = "adxf-v37";
-const APP_BUILD_DATE = "2026-11-05";
+const APP_BUILD = "adxf-v38";
+const APP_BUILD_DATE = "2026-12-08";
 (function(){
   const el=document.getElementById("buildStamp"); if(!el) return;
   const [y,m,d]=APP_BUILD_DATE.split("-").map(Number);
@@ -750,6 +750,28 @@ function buildPiecesFromLoose(loose, pieces){
   });
 }
 
+// MTEXT carries inline formatting (\P paragraph, {\fArial|b0;…}, \H2.5x;): keep the words only
+function cleanMText(s){
+  return String(s||"").replace(/\\P/g," ").replace(/\\[A-Za-z][^;\\{}]*;/g,"").replace(/\\[A-Za-z]/g,"").replace(/[{}]/g,"").replace(/\s+/g," ");
+}
+// Some pattern CADs draw a block's cut line (layer 1) as separate LINE + SPLINE segments instead
+// of one closed POLYLINE. Everything that needs the outline (fill, Measure, Nest, SA, Sew) looks
+// for a closed layer-1 polygon, so chain the segments end to end. Only when every segment joins a
+// closed loop; otherwise the geometry is left exactly as drawn. A piece that has a real layer-1
+// POLYLINE (every AAMA file) is never touched.
+function closeCutSegments(geo){
+  if(geo.some(g=>g.layer==="1" && g.type==="poly" && !g._spline)) return;
+  const segs=geo.filter(g=>g.layer==="1" && (g.type==="line" || g.type==="poly") && g.verts && g.verts.length>1);
+  if(segs.length<2) return;
+  const ch=chainLoops(segs.map(g=>({type:"poly",verts:g.verts})));
+  if(!ch || !ch.loops.length || ch.strays.length) return;
+  const area=vs=>{ let a=0; for(let k=0;k<vs.length-1;k++) a+=vs[k][0]*vs[k+1][1]-vs[k+1][0]*vs[k][1]; return Math.abs(a)/2; };
+  const loops=ch.loops.map(vs=>{ const v=vs.slice(); const a=v[0], z=v[v.length-1]; if(a[0]!==z[0]||a[1]!==z[1]) v.push(a.slice()); return v; })
+    .sort((p,q)=>area(q)-area(p));                    // biggest loop first: it is the outline cutOf() finds
+  segs.forEach(g=>geo.splice(geo.indexOf(g),1));
+  geo.unshift(...loops.map(vs=>({type:"poly",layer:"1",closed:true,verts:vs})));
+}
+
 function parseDXF(buffer){
   // Decode as GBK (superset of ASCII → numbers fine, Chinese names correct)
   let text;
@@ -799,6 +821,8 @@ function parseDXF(buffer){
       else if(val==="LINE"){ ent={type:"LINE",layer:"0",x1:0,y1:0,x2:0,y2:0}; }
       else if(val==="POINT"){ ent={type:"POINT",layer:"0",x:0,y:0}; }
       else if(val==="TEXT"){ ent={type:"TEXT",layer:"0",x:0,y:0,str:""}; }
+      else if(val==="MTEXT"){ ent={type:"MTEXT",layer:"0",x:0,y:0,str:"",_head:""}; }
+      else if(val==="SPLINE"){ ent={type:"SPLINE",layer:"0",deg:3,closed:false,cps:[],knots:[],wts:[],fit:[],_p:null,_f:null}; }
       else if(val==="INSERT"){ ent={type:"INSERT",name:"",x:0,y:0}; }
       else { ent=null; }
       continue;
@@ -838,6 +862,24 @@ function parseDXF(buffer){
           else if(code==="20") ent.y=parseFloat(val);
           else if(code==="1") ent.str=valRaw;
           break;
+        case "MTEXT":                                // long MTEXT: 3 = leading 250-char chunks, 1 = the rest
+          if(code==="8") ent.layer=val;
+          else if(code==="10") ent.x=parseFloat(val);
+          else if(code==="20") ent.y=parseFloat(val);
+          else if(code==="3") ent._head+=valRaw;
+          else if(code==="1") ent.str=cleanMText(ent._head+valRaw);
+          break;
+        case "SPLINE":                               // curved cut / sew lines (tessellated when the piece is built)
+          if(code==="8") ent.layer=val;
+          else if(code==="70") ent.closed=((parseInt(val)||0)&1)===1;
+          else if(code==="71") ent.deg=parseInt(val)||3;
+          else if(code==="40") ent.knots.push(parseFloat(val));
+          else if(code==="41") ent.wts.push(parseFloat(val));
+          else if(code==="10") ent._p=[parseFloat(val),0];
+          else if(code==="20"){ if(ent._p){ ent._p[1]=parseFloat(val); ent.cps.push(ent._p); ent._p=null; } }
+          else if(code==="11") ent._f=[parseFloat(val),0];
+          else if(code==="21"){ if(ent._f){ ent._f[1]=parseFloat(val); ent.fit.push(ent._f); ent._f=null; } }
+          break;
         case "INSERT":
           if(code==="2") ent.name=val;
           else if(code==="10") ent.x=parseFloat(val);
@@ -867,7 +909,7 @@ function parseDXF(buffer){
   // Build pieces. Extract metadata from TEXT entities.
   const metaKeys = {
     "Piece Name":"name","Size":"size","Quantity":"qty",
-    "Material":"material","Category":"category","Annotation":"annotation"
+    "Material":"material","Category":"category","Annotation":"annotation","Fabric":"material"
   };
   const pieces = [];
   // Some pattern CADs reuse one block name for several pieces in a size (two different backs
@@ -887,14 +929,24 @@ function parseDXF(buffer){
     const dx=ins.x||0, dy=ins.y||0;
     const meta={name:b.name};
     const geo=[]; const labels=[];
+    const fromText={};                      // keys a TEXT set: an MTEXT "COMMENT:" note never overrides them
     b.ents.forEach(e=>{
-      if(e.type==="TEXT"){
-        const s=(e.str||"").trim();
+      if(e.type==="TEXT" || e.type==="MTEXT"){
+        // some CADs write the metadata as MTEXT "COMMENT:Piece Name: …" (and FABRIC: for the material)
+        const s=(e.str||"").trim().replace(/^COMMENT:\s*/i,"");
         let matched=false;
         for(const key in metaKeys){
-          if(s.startsWith(key+":")){ meta[metaKeys[key]] = s.slice(key.length+1).trim(); matched=true; break; }
+          if(s.toLowerCase().startsWith(key.toLowerCase()+":")){
+            const k=metaKeys[key];
+            if(e.type==="TEXT" || !fromText[k]) meta[k] = s.slice(key.length+1).trim();
+            if(e.type==="TEXT") fromText[k]=true;
+            matched=true; break;
+          }
         }
         if(!matched && s) labels.push({x:e.x+dx,y:e.y+dy,str:s,layer:e.layer});
+      } else if(e.type==="SPLINE"){
+        const pts=tessSpline(e);
+        if(pts && pts.length>1) geo.push({type:"poly",layer:normLayer(e.layer),closed:!!e.closed,verts:pts.map(v=>[v[0]+dx,v[1]+dy]),_spline:true});
       } else if(e.type==="POLYLINE"){
         geo.push({type:"poly",layer:normLayer(e.layer),closed:e.closed,verts:e.verts.map(v=>[v[0]+dx,v[1]+dy])});
       } else if(e.type==="LINE"){
@@ -903,6 +955,7 @@ function parseDXF(buffer){
         geo.push({type:"point",layer:normLayer(e.layer),x:e.x+dx,y:e.y+dy});
       }
     });
+    closeCutSegments(geo);
     // bounding box (from cut line if present, else all)
     let minx=1e9,miny=1e9,maxx=-1e9,maxy=-1e9;
     geo.forEach(g=>{
@@ -1383,14 +1436,14 @@ function pieceTerm(name){ const p=String(name).split("."); return p.length>=2 ? 
 let translateEnabled = true;
 const GLOSSARY = {
   "面料":"Fabric","里料":"Lining","里布":"Lining","罗纹":"Rib","衬":"Interfacing","布":"Fabric",
-  "前片":"Front","后片":"Back","前面":"Front","后面":"Back","侧片":"Side panel","侧":"Side",
+  "前片":"Front","后片":"Back","前身片":"Front","后身片":"Back","前面":"Front","后面":"Back","侧片":"Side panel","侧":"Side",
   "袖子":"Sleeve","袖口":"Cuff","袖":"Sleeve",
   "领子":"Collar","领座":"Collar stand","领":"Collar",
   "腰头":"Waistband","腰面":"Waistband","腰里":"Waistband lining","腰":"Waist",
   "袋布大":"Pocket bag (large)","袋布小":"Pocket bag (small)","袋布":"Pocket bag","袋盖":"Pocket flap","口袋":"Pocket","袋":"Pocket",
   "门襟":"Placket","里襟":"Under placket","挂面":"Facing","贴边":"Facing",
   "过肩":"Yoke","育克":"Yoke","裤襻":"Belt loop","串带":"Belt loop",
-  "拉链":"Zipper","纽扣":"Button","扣":"Button","帽":"Hood","下摆":"Hem","大身":"Body",
+  "拉链":"Zipper","纽扣":"Button","扣":"Button","帽":"Hood","下摆":"Hem","大身":"Body","身":"body",
   "前中":"Center front","后中":"Center back","裤":"Trouser","裙":"Skirt",
   "大":"large","小":"small","左":"left","右":"right","上":"upper","下":"lower","内":"inner","外":"outer",
   "前":"front","后":"back","中":"center","片":"panel","条":"strip","块":"piece","均码":"One size"

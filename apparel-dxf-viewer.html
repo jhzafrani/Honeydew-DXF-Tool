@@ -492,8 +492,8 @@
 "use strict";
 /* ---- build stamp: APP_BUILD must equal CACHE in both sw.js files — bump all three on every
         release (tools/tests/buildstamp.js checks they agree) ---- */
-const APP_BUILD = "adxf-v38";
-const APP_BUILD_DATE = "2026-12-08";
+const APP_BUILD = "adxf-v39";
+const APP_BUILD_DATE = "2026-12-10";
 (function(){
   const el=document.getElementById("buildStamp"); if(!el) return;
   const [y,m,d]=APP_BUILD_DATE.split("-").map(Number);
@@ -792,7 +792,16 @@ function parseDXF(buffer){
     else if(insunits===5){ unitScale=10; nativeUnit="cm"; }     // centimetres
     else if(insunits===6){ unitScale=1000; nativeUnit="mm"; }   // metres
     else if(insunits===4){ unitScale=1; nativeUnit="mm"; }      // millimetres
-    // 0 / absent → leave the mm base untouched (AAMA files are already mm)
+    else {
+      // 0 / absent → AAMA/ASTM files state the unit in a TEXT "Units: ENGLISH" (inches) or
+      // "UNITS: METRIC" (mm) instead. METRIC and untagged files keep the mm base and leave the
+      // display unit alone.
+      for(let i=0;i<pairs.length;i++){
+        if(pairs[i][0]!=="1") continue;
+        const um=/^\s*units\s*:\s*(english|metric)\b/i.exec(pairs[i][1]||"");
+        if(um){ if(um[1].toLowerCase()==="english"){ unitScale=25.4; nativeUnit="in"; } break; }
+      }
+    }
   }
 
   const blocks = [];      // file order: {name, ents:[], base:[x,y], meta:{}, texts:[]} — names can repeat
@@ -1032,7 +1041,7 @@ function parseDXF(buffer){
       p.labels.forEach(l=>{ l.x*=unitScale; l.y*=unitScale; });
       p.bbox=p.bbox.map(v=>v*unitScale);
     });
-    annotationsFound.forEach(a=>{ a.pts=a.pts.map(pt=>[pt[0]*unitScale, pt[1]*unitScale]); });
+    // annotations are NOT scaled: the viewer writes ANNO1/ANNO payloads in the mm base already
   }
 
   // ---- re-apply a saved artboard layout (per-piece transform in mm) ----
